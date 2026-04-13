@@ -1,0 +1,1769 @@
+---
+  title: "ADC Data Dashboard"
+output: 
+  flexdashboard::flex_dashboard:
+  orientation: columns
+vertical_layout: fill
+runtime: shiny
+---
+  
+  ```{r README data wrangling, include=FALSE}
+# This is the data processing step of the data workflow- data import code chunk reads in all the excel sheets as a dataframe. Make sure to put these in your working directory (use setwd() to change your working directory) to ensure that if you change of the excel files in your working directory will be automatically changed in R as well the next time you load the dashboard ---> !!Make sure to click republish in R once you make a change in the excel sheets to add the changes to the dashboard!!
+
+# Code chunks to define:
+# * setup (libraries)
+# * data import - including cleaning steps to get rid of unneeded columns and standardize column names and types
+# * data clean - more cleaning steps done to the NCA data to make sure it matches the formatting of the other data frames
+# * data merge - merging steps into one data frame for analysis and visualization
+# * setup data for filters - add a site combination column for filtering purposes and axis labels to make graph titles/axes more reader friendly downstream
+
+# All data wrangling steps used to import, clean, and define the data frames and columns to be used in the analysis 
+```
+
+```{r setup, include=FALSE}
+#options(repos = c(CRAN = "https://cran.rstudio.com/")) ---> if packrat isnt working when publishing, add this line to code
+
+library(tidyverse) #data visualization and cleaning
+library(readxl) #read excel file
+library(plotly) #create interactive plots
+library(shiny) #dashboard
+library(DT) #interactive tables
+library(lme4) #data analysis/regression
+library(pheatmap) #heatmap
+
+```
+
+```{r data import, warning = FALSE, echo=FALSE}
+
+# CNJ data attached to its CNP
+CNJ_data = read_excel("NCA_CNJ_anonym.xlsx", sheet = "CompiledMoleculeNumber", na = c("NA", "missing", "—", "", " ")) %>% #define what counts as missing values
+  janitor::clean_names() %>% #snake_case for col names 
+  rename(cnj_id = molecule_id) #match column names to other df to prepare for merge
+
+# property1/solubility data attached to its CNJ
+property1_data = read_excel("property1_data_anonym.xlsx", sheet = "project2", na = c("NA", "missing", "—", "", " ", "-")) %>% #define what counts as missing values
+  janitor::clean_names() %>% #snake_case for col names
+  select(cnj_id, property1_rt_old, property1_rt_new, solubility_percent_recovery_in_pbs) %>% #select relevant cols
+  mutate(solubility_percent_recovery_in_pbs = solubility_percent_recovery_in_pbs * 100) #convert to percentage
+
+# NCA data attached to its CNP
+data = read_excel("NCA_Final_Parameters_anonym.xlsx", sheet = "Sheet1", na = c("NA", "missing", "—", "", " ")) %>% #define what counts as missing values
+  janitor:: clean_names() %>% #snake_case for col names
+  rename(linker_drug = linker) #match column names to other df to prepare for merge
+
+#property2 data attached to its CNP
+property2_data = read_excel("ADC_property2_Compilation_anonym.xlsx", sheet = "property2", na = c("NA", "missing", "—", "", " ")) %>% #define what counts as missing values
+  janitor:: clean_names() %>% #snake_case for col names 
+  mutate(across(property3:property4, as.numeric),
+         cnp = x1,
+         cnp = as.factor(cnp)) #set continuous variables as numeric for analyses
+
+#time concentration data attached to CNJ/PUR/APB
+time_conc_data = read_excel("Time_Conc_Curves_anonym.xlsx", sheet = "Sheet1", 
+                            #define what counts as missing values
+                            na = c("No sample", "BQL(<0.3)", "BQL(<0.1)", "BQL", "BLQ(<0.1)", "BLQ")) %>% 
+  janitor:: clean_names() %>%  #snake_case for col names
+  rename(study = studyid) %>%
+  mutate(
+    concentration_result = as.numeric(concentration_result),
+    relative_nominal_time = as.numeric(relative_nominal_time)) %>% #set continuous variables as numeric
+  filter(!is.na(concentration_result)) %>% 
+  mutate(subjID = paste0(study, "-", subject)) #subjID needed for filtering downstream
+```
+
+```{r data clean}
+data_clean =
+  data %>% 
+  drop_na(subject) %>% #drop any rows that are missing data in the subject column
+  select(study:cnp, property1:subject, hl_lambda_z, cmax, cmax_d, au_clast, au_clast_d, aucinf_obs, aucinf_d_obs, cl_obs, vss_obs) %>% #keep relevant columns
+  mutate(subjID = paste0(study, "-", subject)) %>%   #create subjID for merging
+  mutate( #numeric for continuous variables, factor for categorical varaibles
+    across(study:cnp, as.factor),
+    across(property1:solubility, as.numeric),
+    across(molecule_id:species, as.factor),
+    dar = as.numeric(dar),
+    across(site_1:site_3, as.factor),
+    dose = as.numeric(dose),
+    across(hl_lambda_z:vss_obs, as.numeric),
+    subjID = as.factor(subjID)
+  ) %>% 
+  distinct(subjID, .keep_all = TRUE) #make sure there are no repeat rows of same data
+```
+
+```{r data merge}
+property1_CNJ = CNJ_data %>% 
+  left_join(property1_data, by = "cnj_id") %>% # merge property1 with CNJ data so that the molecules are attached to it CNJ and CNP
+  mutate(
+    property1_rt_old = property1_rt_old + 3, #convert old property1 values to new (based off team input)
+    property1 = ifelse(is.na(property1_rt_old), property1_rt_new, property1_rt_old),
+    cnp_abp = as.factor(cnp_abp)) %>% #create one property1 column = to old property1 data if that exists or new property1 data if that exists
+  select(cnj_id, cnp_abp, property1, solubility_percent_recovery_in_pbs) %>% 
+  rename(cnp = cnp_abp,
+         solubility = solubility_percent_recovery_in_pbs)
+
+data_merged = #merge the property1 data attached to CNJ and CNP to the NCA data attached to CNJ and CNP
+  full_join(property1_CNJ, data_clean, by = "cnp", relationship = "many-to-many") %>% #many-to-many selected since molecules repeat
+  drop_na(subject) %>% #drop any rows without a subject (ie no NCA data exists if no subject)
+  distinct(subjID, .keep_all = TRUE) %>% #subjID is a unique value for each row, keeping only the distinct values of this means dropping any repeat rows
+  mutate(
+    property1 = ifelse(is.na(property1.x), property1.y, property1.x), # combine property1 colomns into one column
+    solubility = ifelse(is.na(solubility.x), solubility.y, solubility.x)) %>% #combine solubility columns into one
+  select(-property1.y, -property1.x, -solubility.y, -solubility.x) %>% #drop unused columns
+  #Merge property2 data using similar process as above
+  full_join(property2_data, by = "cnp", relationship = "many-to-many") %>% 
+  drop_na(subject) %>%
+  distinct(subjID, .keep_all = TRUE) %>%
+  mutate(solubility = ifelse(!is.na(sol), sol, solubility)) %>%
+  select(-sol)
+
+```
+
+```{r setup data for filters}
+axis_labels = c( #Make dropdown labels more reader friendly -- use <sub> for subscript
+  cmax = "C<sub>max</sub> (ug/mL)",
+  cmax_d = "Dose Normalized C<sub>max</sub> (kg*ug/mL/mg)",
+  au_clast = "AUC<sub>mast</sub> (day*ug/mL)",
+  au_clast_d = "Dose Normalized AUC<sub>last</sub> (day*kg*ug/mL/mg)",
+  aucinf_obs = "AUC<sub>inf</sub> (day*ug/mL)",
+  aucinf_d_obs = "Dose Normalized AUC<sub>inf</sub> (day*kg*ug/mL/mg)",
+  cl_obs = "Clearance (mL/kg)",
+  vss_obs= "V<sub>ss</sub> (mL/kg)",
+  hl_lambda_z= "t<sub>1/2</sub> (day)",
+  property1 = "property1",
+  solubility = "Solubility (% in PBS-1 mg/mL)",
+  species = "Animal Species",
+  clone = "Clone",
+  payload = "Payload",
+  dar = "DAR",
+  linker_drug = "Linker-Drug",
+  dose = "Dose (mg/kg)",
+  property3 = "Property 3")
+
+# Function to create a site combination column
+create_site_combination = function(site_1, site_2, site_3) { 
+  # Combine all sites into a vector, remove NAs, and sort
+  sites = c(site_1, site_2, site_3)
+  sites = sites[!is.na(sites)]
+  sites = sort(sites)
+  
+  # Return a standardized string which concatenates all sites together
+  if (length(sites) == 0) {
+    return(NA)
+  } else {
+    return(paste(sites, collapse = "-"))
+  } #end else statement
+} # end function
+
+# Create a normalized site combination column in your data
+data_merged = data_merged %>%
+  rowwise() %>%
+  mutate(
+    site_combination = create_site_combination(site_1, site_2, site_3)
+  ) %>%
+  ungroup()
+
+# Function to filter data based on site selection (to be used in filter_df())
+filtered_data_by_sites = function(data, selected_combinations) {
+  if (is.null(selected_combinations) || length(selected_combinations) == 0 || "All" %in% selected_combinations) { #if selected_combinations is empty or 0 or All is selected
+    return(data) #return unfiltered data
+  }
+  
+  filtered_data = data %>%
+    filter(site_combination %in% selected_combinations) # else filter rows where the site combination matches any of the selected combinations
+  
+  return(filtered_data)
+}
+```
+
+
+
+```{r README server, include=FALSE}
+# This is the data analysis/ visualization step of the data workflow. They are all based in reactives so are subject to change whenever user changes an input.
+# Code chunks to define 
+#   * get filter inputs:
+#       *sets up the filters to be interconnected - filters data based on previous filter choices and sets up choices of future filters based off previous filter choices
+#   *  the reactives:
+#     * reactive eq for filters - filter data based on all filter choices except dose and sites
+#     * reactive of fully filtered data from user inputs - filter data based off all filters (breaking them up makes it easier to create site selection filter)
+#     * reactive to split filtered data for species comparison - split the data into seperate dataframes for each species 
+#     * reactive of regression model based on user input - mixed effect model (random effects = group, study, and CNP) for chosen x and y values (user inputs)
+#     * reactive to get predicted values from regression - get these values to create regression line in plot
+#     * reactive to test association - test correlation or ANOVa (based on variable type)
+#     * reactive to get R2 values - test how well the regression fits to the data
+#     * reactive for DAR4 site heatmap and plot - site heatmap that compare site combination based on inputted PK value 
+#     * reactive for time conc curves - get the unique subjIDs from filtered data and only show the time - conc data that have the same subjID
+#   * the outputs$:
+#     * last updated info for data files - everytime excel sheet is updated, will updated to reflect the date it was last changed/updated
+#     * filtered data plot - plot fully filtered data from user inputs and be able to change plot type from boxplot, histogram, and heat map
+#     * species comparison plot - take the split data and choose 2 species (based on inputs). filter these dataframes to show only the inputted y-variable and then combine          into one df to plot
+#     * regression plot - plot the fully filtered data and include regression line and eq (if available)
+#     * time- conc plot - plot the curves based on filtered data
+#     * species comp table and data points table - create a table to include the information of the data points shown in the respective plots
+#     * data summary - how many data points included in the filtered data
+#     * association table - show correlation/ ANOVA values with the p-val
+#     * R2 table - show the R2 values
+#     * time- conc table - create a table to include the information of the data points shown in the plot
+```
+
+```{r get filter inputs}
+# species dropdown
+observeEvent(input$payload_choice, { #execute this code block whenever payload changes
+  current_data = data_merged #unfiltered data
+  
+  if (!is.null(input$payload_choice) && !("All" %in% input$payload_choice)) { #if payload has a value and that value is not "all"
+    current_data = current_data %>% filter(payload %in% input$payload_choice) #filter the data to contain only the data points in the user selection
+  }
+  new_choices = c("All", sort(unique(as.character(current_data$species)))) #new choices of species depends on the filtered data based off payload choice
+  
+  # Update choices while preserving valid selections
+  current_selection = input$species_choice #user input
+  valid_selection = intersect(current_selection, new_choices) #this drops any selection a user may have made that wasnt in new_choices
+  
+  updateSelectizeInput(session, "species_choice", #this changes the species dropdown reactively
+                       choices = new_choices, #choices based off filtered data
+                       selected = valid_selection) #selected can only be from valid set of choices
+}, ignoreNULL = FALSE) #execute block even if initial selection is NULL
+
+# mAb/clone dropdown
+observeEvent(list(input$payload_choice, input$species_choice), { #execute whenever payload or species changes
+  current_data = data_merged #unfiltered data
+  
+  #if previous filters have a value and that value is not "all", filter data to contain only the data points in the user selection
+  if (!is.null(input$payload_choice) && !("All" %in% input$payload_choice)) {
+    current_data = current_data %>% filter(payload %in% input$payload_choice)
+  }
+  if (!is.null(input$species_choice) && !("All" %in% input$species_choice)) {
+    current_data = current_data %>% filter(species %in% input$species_choice)
+  }
+  new_choices = c("All", sort(unique(as.character(current_data$clone)))) #new choices depends on the filtered data
+  
+  # Get current selection (handle NULL case)
+  current_selection = input$mab_choice %||% character(0) #current_selection = user inputs if available else it = "0"
+  valid_selection = intersect(current_selection, new_choices) #user input
+  
+  updateSelectizeInput(session, "mab_choice",  #this changes the dropdown reactively
+                       choices = new_choices, #choices based off filtered data
+                       selected = valid_selection) #selected can only be from valid set of choices
+}, ignoreNULL = FALSE) #execute block even if initial selection is NULL
+
+# linker-drug dropdown
+observeEvent(list(input$payload_choice, input$species_choice, input$mab_choice), { #execute whenever payload, species, or clone changes
+  current_data = data_merged #unfiltered data
+  
+  #if previous filters have a value and that value is not "all", filter data to contain only the data points in the user selection
+  if (!is.null(input$payload_choice) && !("All" %in% input$payload_choice)) {
+    current_data = current_data %>% filter(payload %in% input$payload_choice)
+  }
+  if (!is.null(input$species_choice) && !("All" %in% input$species_choice)) {
+    current_data = current_data %>% filter(species %in% input$species_choice)
+  }
+  if (!is.null(input$mab_choice) && !("All" %in% input$mab_choice)) {
+    current_data = current_data %>% filter(clone %in% input$mab_choice)
+  }
+  new_choices = c("All", sort(unique(as.character(current_data$linker_drug)))) #new choices depends on the filtered data
+  
+  # Get current selection (handle NULL case)
+  current_selection = input$linker_choice %||% character(0) #current_selection = user inputs if available else it = "0"
+  valid_selection = intersect(current_selection, new_choices) #user input
+  
+  updateSelectizeInput(session, "linker_choice",  #this changes the dropdown reactively
+                       choices = new_choices, #choices based off filtered data
+                       selected = valid_selection) #selected can only be from valid set of choices
+}, ignoreNULL = FALSE) #execute block even if initial selection is NULL
+
+# DAR dropdown
+observeEvent(list(input$payload_choice, input$species_choice, input$mab_choice, input$linker_choice), { #execute if payload, species, clones, or linker changes 
+  current_data = data_merged #unfiltered data
+  
+  #if previous filters have a value and that value is not "all", filter data to contain only the data points in the user selection
+  if (!is.null(input$payload_choice) && !("All" %in% input$payload_choice)) {
+    current_data = current_data %>% filter(payload %in% input$payload_choice)
+  }
+  if (!is.null(input$species_choice) && !("All" %in% input$species_choice)) {
+    current_data = current_data %>% filter(species %in% input$species_choice)
+  }
+  if (!is.null(input$mab_choice) && !("All" %in% input$mab_choice)) {
+    current_data = current_data %>% filter(clone %in% input$mab_choice)
+  }
+  if (!is.null(input$linker_choice) && !("All" %in% input$linker_choice)) {
+    current_data = current_data %>% filter(linker_drug %in% input$linker_choice)
+  }
+  new_choices = c("All", sort(unique(as.character(current_data$dar)))) #new choices depends on the filtered data
+  
+  # Get current selection (handle NULL case)
+  current_selection = input$dar_choice %||% character(0) #current_selection = user inputs if available else it = "0"
+  valid_selection = intersect(current_selection, new_choices) #user input
+  
+  updateSelectizeInput(session, "dar_choice", #this changes the dropdown reactively
+                       choices = new_choices, #choices based off filtered data
+                       selected = valid_selection) #selected can only be from valid set of choices
+}, ignoreNULL = FALSE) #execute block even if initial selection is NULL
+
+# Slider for Dose
+observe({
+  current_data = filtered_data_for_choices()
+  req(current_data)
+  
+  dose_min = min(current_data$dose, na.rm = TRUE)
+  dose_max = max(current_data$dose, na.rm = TRUE) #the min and max of dose is based off the filters put on the data
+  
+  if (!is.finite(dose_min) || !is.finite(dose_max)) { 
+    dose_min = min(data_merged$dose, na.rm = TRUE)
+    dose_max = max(data_merged$dose, na.rm = TRUE)
+  } #if the min/max of the filtered data is infinity/DNE then the min/max of the slider reverts to the original data_merged df
+  
+  updateSliderInput(session, "dose_range",
+                    min = dose_min,
+                    max = dose_max,
+                    value = input$dose_range %||% c(dose_min, dose_max) 
+  ) #if input$dose_range = NULL, the slider is set to min/max of the data set (defined above). once an input has been made, the min/max stays at that selection
+})
+
+#Site Selection
+output$all_sites_ui = renderUI({
+  current_data = filtered_data_for_choices() #filtered for all choices excluding sites, dose, and extra filters
+  
+  if (nrow(current_data) > 0) { #if filtered reactive has data
+    
+    site_combinations = sort(unique(as.character(current_data$site_combination))) #sort from least to greatest
+    site_combinations = site_combinations[!is.na(site_combinations)] #drop any NA values
+    site_combinations = c("All", site_combinations) #add an all option
+    
+    current_selection = input$site_combination_choice %||% character(0) #current_selection = user inputs if available else it = "0"
+    valid_selection = intersect(current_selection, site_combinations) #choices will be based off available choices in filtered data- to change if filter choices change
+    
+    checkboxGroupInput(
+      "site_combination_choice", 
+      "Site Selection:", #title
+      choices = site_combinations, #site combinations from filtered data that is sorted, dropped NA values, and includes an All option
+      selected = valid_selection #choices made previously will remain as long as they are valid even when the previous filters change
+    ) #end checkboxGroupInput
+  } #end if
+})
+
+# Study Selection
+observeEvent(list(input$payload_choice, input$species_choice, input$mab_choice, input$linker_choice, input$site_combination_choice), { 
+  #execute if payload, species, clones, linker, or sites changes
+  current_data = data_merged #unfiltered data
+  
+  #if previous filters have a value and that value is not "all", filter data to contain only the data points in the user selection
+  if (!is.null(input$payload_choice) && !("All" %in% input$payload_choice)) {
+    current_data = current_data %>% filter(payload %in% input$payload_choice)
+  }
+  if (!is.null(input$species_choice) && !("All" %in% input$species_choice)) {
+    current_data = current_data %>% filter(species %in% input$species_choice)
+  }
+  if (!is.null(input$mab_choice) && !("All" %in% input$mab_choice)) {
+    current_data = current_data %>% filter(clone %in% input$mab_choice)
+  }
+  if (!is.null(input$linker_choice) && !("All" %in% input$linker_choice)) {
+    current_data = current_data %>% filter(linker_drug %in% input$linker_choice)
+  }
+  if (!is.null(input$site_combination_choice) && !("All" %in% input$site_combination_choice)) {
+    current_data = filtered_data_by_sites(current_data, input$site_combination_choice)
+  }
+  new_choices = c("All", sort(unique(as.character(current_data$study)))) #new choices depends on the filtered data
+  
+  # Get current selection (handle NULL case)
+  current_selection = input$study_choice %||% character(0) #current_selection = user inputs if available else it = "0"
+  valid_selection = intersect(current_selection, new_choices) #user input
+  
+  updateSelectizeInput(session, "study_choice", #this changes the dropdown reactively
+                       choices = new_choices, #choices based off filtered data
+                       selected = valid_selection) #selected can only be from valid set of choices
+}, ignoreNULL = FALSE) #execute block even if initial selection is NULL
+
+# Molecule Selection
+observeEvent(list(input$payload_choice, input$species_choice, input$mab_choice, input$linker_choice, input$site_combination_choice), { 
+  #execute if payload, species, clones, linker, sites, or study changes
+  current_data = data_merged #unfiltered data
+  
+  #if previous filters have a value and that value is not "all", filter data to contain only the data points in the user selection
+  if (!is.null(input$payload_choice) && !("All" %in% input$payload_choice)) {
+    current_data = current_data %>% filter(payload %in% input$payload_choice)
+  }
+  if (!is.null(input$species_choice) && !("All" %in% input$species_choice)) {
+    current_data = current_data %>% filter(species %in% input$species_choice)
+  }
+  if (!is.null(input$mab_choice) && !("All" %in% input$mab_choice)) {
+    current_data = current_data %>% filter(clone %in% input$mab_choice)
+  }
+  if (!is.null(input$linker_choice) && !("All" %in% input$linker_choice)) {
+    current_data = current_data %>% filter(linker_drug %in% input$linker_choice)
+  }
+  if (!is.null(input$site_combination_choice) && !("All" %in% input$site_combination_choice)) {
+    current_data = filtered_data_by_sites(current_data, input$site_combination_choice)
+  }
+  if (!is.null(input$cnj_choice) && !("All" %in% input$cnj_choice)) {
+    current_data = current_data %>% filter(cnj_id %in% input$cnj)
+  }
+  new_choices = c("All", sort(unique(as.character(current_data$cnj_id)))) #new choices depends on the filtered data
+  
+  # Get current selection (handle NULL case)
+  current_selection = input$cnj_choice %||% character(0) #current_selection = user inputs if available else it = "0"
+  valid_selection = intersect(current_selection, new_choices) #user input
+  
+  updateSelectizeInput(session, "cnj_choice", #this changes the dropdown reactively
+                       choices = new_choices, #choices based off filtered data
+                       selected = valid_selection) #selected can only be from valid set of choices
+}, ignoreNULL = FALSE) #execute block even if initial selection is NULL
+```
+
+
+```{r reactive eq for filters}
+# This reactive expression will hold the dynamically filtered data for dropdown choices (to make the filters cascading)
+filtered_data_for_choices = reactive({
+  df = data_merged # Start with the full dataset
+  
+  # Apply filters based on previous selections
+  if (!is.null(input$payload_choice) && !("All" %in% input$payload_choice)) { #if not NULL and not ALL
+    df = df %>% filter(payload %in% input$payload_choice) #filter based on user inputs
+  }
+  
+  if (!is.null(input$species_choice) && length(input$species_choice) > 0 && !("All" %in% input$species_choice)) { #if not NULL, contains a value, and not ALL
+    df = df %>% filter(species %in% input$species_choice) #filter based on user inputs
+  }
+  
+  if (!is.null(input$mab_choice) && length(input$mab_choice) > 0 &&  !("All" %in% input$mab_choice)) { #if not NULL, contains a value, and not ALL
+    df = df %>% filter(clone %in% input$mab_choice) #filter based on user inputs
+  }
+  
+  if (!is.null(input$linker_choice) && length(input$linker_choice) > 0 &&  !("All" %in% input$linker_choice)) { #if not NULL, contains a value, and not ALL
+    df = df %>% filter(linker_drug %in% input$linker_choice) #filter based on user inputs
+  }
+  
+  if (!is.null(input$dar_choice) && length(input$dar_choice) > 0 &&  !("All" %in% input$dar_choice)) { #if not NULL, contains a value, and not ALL
+    df = df %>% filter(dar %in% as.numeric(input$dar_choice)) #filter based on user inputs
+  }
+  return(df)
+})
+
+```
+
+```{r reactive of fully filtered data from user inputs}
+# Create a reactive expression to  to allow the filters to change the data being analyzed if user inputs in the dropdowns change
+# used for regression/ graphs
+
+filter_df = reactive({
+  #assign a variable to the current reactive expressions (changes based on user input)
+  data_viz = filtered_data_for_choices()
+  
+  #function defined earlier - takes data_viz as the data input and input$site_combination_choice as the selected_combination input and carries out function based on that     
+  data_viz = filtered_data_by_sites(data_viz, input$site_combination_choice)
+  
+  data_viz = #final filtration steps for dose and "extra" filters
+    data_viz %>%
+    filter(
+      if (!is.null(input[["dose_range"]])) {
+        .data$dose >= input[["dose_range"]][1] & .data$dose <= input[["dose_range"]][2] 
+      } else {
+        TRUE
+      },
+      if (!is.null(input[["study_choice"]]) && !("All" %in% input[["study_choice"]])) {
+        .data$study %in% input[["study_choice"]]
+      } else {
+        TRUE
+      },
+      if (!is.null(input[["cnj_choice"]]) && !("All" %in% input[["cnk_choice"]])) {
+        .data$cnj_id %in% input[["cnj_choice"]]
+      } else {
+        TRUE
+      }
+    ) %>%
+    filter(!!sym(input$y_axis_choice) > 0) # Ensure Y is strictly positive
+  
+  return(data_viz)
+})
+```
+
+```{r reactive to split filtered data for species comparison}
+# Reactive expression to get the unique studies from the filtered data
+split_species = reactive({
+  # Ensure filter_df() has data before proceeding
+  req(filter_df())
+  
+  data = filter_df()
+  
+  split_data = split(data, data$species)
+  
+  return(split_data)
+})
+```
+
+```{r reactive of regression model based on user input}
+model_reactive = reactive({
+  #assign a variable to the current reactive expressions (changes based on user input)
+  df_filtered = filter_df() 
+  req(df_filtered) # Ensure filtered data is available
+  
+  df_filtered = df_filtered %>% filter(dar != 0) #keep all data that is not dar = 0 for analysis
+  
+  # Only run if there's enough data and variability for the model
+  if (nrow(df_filtered) > 1 && length(unique(df_filtered[[input$x_axis_choice]])) > 1) {
+    tryCatch({ #handle errors more gracefully
+      mixed_model = glmer( #fixed effects = x-axis choice, random effects = study and group
+        formula = paste0(input$y_axis_choice, " ~ ", input$x_axis_choice, " + (1 | study) + (1 | group) + (1 | cnp)"), 
+        data = df_filtered,
+        family = Gamma(link="log")) # used for biological experiments
+      return(mixed_model)
+    }, error = function(e) {
+      return(NULL) #return NULL if model throws an error
+    }) #end of tryCatch
+  } else { #return NULL if theres not enough data/variability
+    return(NULL)
+  } #end else
+})
+```
+
+```{r reactive to get regression equation}
+equation_reactive = reactive({ #get regression eq
+  #assign a variable to the current reactive expressions (changes based on user input)
+  x_var = input$x_axis_choice
+  y_var = input$y_axis_choice
+  df_filtered = filter_df()  
+  model_fit = model_reactive()
+  
+  req(df_filtered) # require filtered data
+  
+  df_filtered = df_filtered %>% filter(dar != 0) #keep all data that is not dar = 0 for analysis
+  
+  # Return NULL if no model
+  if (is.null(model_fit)) return(NULL)
+  
+  #find the regression line eq if x is numeric
+  x_numeric = is.numeric(data_merged[[x_var]])
+  
+  if (x_numeric) {
+    tryCatch({ #handle errors more gracefully
+      fixed_effects = fixef(model_fit) #extract values from model
+      intercept_coef = fixed_effects["(Intercept)"] #give var names to extracted values
+      slope_coef = fixed_effects[x_var] #give var names to extracted values
+      sprintf("log(%s) = %.3f + %.3f * %s", y_var, intercept_coef, slope_coef, x_var) #print values - %s used for a string, %3f used for floating # and keeps 3 decimal places
+    }, error = function(e) { #return NULL if theres an error
+      return(NULL)
+    }) #end of tryCatch
+  } else { #return NULL if theres not enough data/variability
+    return(NULL)
+  }
+})
+```
+
+```{r reactive to get predicted values from regression}
+model_values_reactive = reactive({ # Reactive for predicted values from the model (based on user inputs)
+  #assign a variable to the current reactive expressions (changes based on user input)
+  df_filtered = filter_df()
+  model_fit = model_reactive()
+  
+  req(df_filtered, model_fit) #ensure these variables have value before continuing
+  
+  df_filtered = df_filtered %>% filter(dar != 0) #keep all data that is not dar = 0 for analysis
+  
+  #assign value to user inputs
+  x_var = input$x_axis_choice
+  y_var = input$y_axis_choice
+  
+  # Determine if x_var is numeric or categorical from the original data structure
+  x_numeric = is.numeric(data_merged[[x_var]]) # Assuming data_merged is your full dataset
+  
+  # Initialize predicted_data for fixed effects (doesn't need study/group yet)
+  predicted_data_fixed = NULL
+  
+  if (x_numeric) {
+    # If X is numeric, create a sequence of X values across its range for a smooth line
+    x_range = range(df_filtered[[x_var]], na.rm = TRUE)
+    new_x_values = seq(x_range[1], x_range[2], length.out = 100)
+    
+    predicted_data_fixed = data.frame(val = new_x_values)
+    colnames(predicted_data_fixed) = x_var
+    
+  } else { #x is not numeric
+    # If X is categorical, predict for each unique level present in the filtered data
+    unique_x_levels = unique(df_filtered[[x_var]])
+    if (length(unique_x_levels) < 1) {
+      return(NULL) # No levels to predict for
+      
+    } # end if
+    
+    #when length(unique_x_levels) > 1
+    #create df for fixed effects
+    predicted_data_fixed = data.frame(val = unique_x_levels)
+    colnames(predicted_data_fixed) = x_var
+    
+    # Ensure correct factor levels for df
+    if (is.factor(data_merged[[x_var]])) {
+      predicted_data_fixed[[x_var]] = factor(predicted_data_fixed[[x_var]], levels = levels(data_merged[[x_var]]))
+    } #end child if
+  } #end parent else
+  
+  #Predictions based on fixed effects only (population average)
+  predictions_fixed = predict(model_fit, newdata = predicted_data_fixed, type = "response", re.form = NA)
+  
+  # Create a combined data frame that includes a 'type' column to distinguish
+  predicted_df_fixed = cbind(predicted_data_fixed, predicted_y = predictions_fixed, type = "Fixed Effects (Overall Average)")
+  
+  return(predicted_df_fixed)
+})
+```
+
+```{r reactive to test association}
+association_reactive = reactive({
+  #assign value to the current reactive expression (changes based on user input)
+  req(input$x_axis_choice, input$y_axis_choice, filter_df())
+  
+  df_filtered = filter_df()  
+  x_var = input$x_axis_choice
+  y_var = input$y_axis_choice  
+  
+  x_numeric = is.numeric(data_merged[[x_var]]) #check if x axis is a numeric vairable
+  
+  # Only run if there's enough data and variability for the model
+  if (nrow(df_filtered) > 1 && length(unique(df_filtered[[x_var]])) > 1 && length(unique(df_filtered[[y_var]])) > 1) {
+    if(x_numeric) { #if x is numeric, find the spearman correlation between the x and y variables using the filtered data
+      correlation = cor.test(df_filtered[[x_var]], df_filtered[[y_var]], method = "spearman", use = "complete.obs")
+      p_value = round(correlation$p.value, 5) #find the associated p-value (round to 5 places)
+      corr_coefficient = round(correlation$estimate, 5) #find the associated r value (round to 5 places)
+      asc_df = data.frame("Association" = "Spearman Correlation", #report the values as a table
+                          "r" = corr_coefficient, 
+                          "P-Value" = p_value, 
+                          check.names = FALSE) #check.names = FALSE does not convert the column names as something pipeable
+      return(asc_df)
+    } else {
+      aov_model = aov(reformulate(x_var, y_var), data = df_filtered) #reformulate extracts the column name from the string names that are x-/y-var. Conducts the ANOVA test on these columns
+      anova_table = rstatix:: anova_test(aov_model) #get more info (like eta-squared) from rstatix
+      p_value = round(anova_table$p, 5) #extract p value
+      eta_squared = round(anova_table$ges, 5) # Generalized Eta-squared for fit
+      asc_df = data.frame("Association" = "ANOVA", #report values as a table
+                          "<p>&eta;<sup>2</sup></p>" = eta_squared, #<p> HTML coding for paragraph; &eta for symbol eta; and <sup> for superscript
+                          "P-Value" = p_value, 
+                          check.names = FALSE)
+      return(asc_df)
+    } # end child else statement
+  } else {
+    # Not enough data or variability
+    asc_df = data.frame("Association" = "Not applicable", 
+                        Message = "Insufficient data",
+                        check.names = FALSE)
+    return(asc_df)
+  } #end parent else statement
+  
+})
+```
+
+```{r reactive to get R2 values}
+R2_reactive = reactive({
+  
+  current_model = model_reactive()
+  
+  #Find R2 values
+  if (!is.null(current_model) && !is.character(current_model)) { # Ensure model exists and is not an error string
+    r2_vals = MuMIn::r.squaredGLMM(current_model)
+    
+    # Trigamma R2 for gamma link (if available, otherwise use delta R2)
+    if ("trigamma" %in% rownames(r2_vals)) {
+      R2m = round(r2_vals["trigamma", "R2m"], 5)
+      R2c = round(r2_vals["trigamma", "R2c"], 5)
+    } else if ("delta" %in% rownames(r2_vals)) {
+      R2m = round(r2_vals["delta", "R2m"], 5)
+      R2c = round(r2_vals["delta", "R2c"], 5)
+    } else {
+      R2m = "N/A"
+      R2c = "N/A"
+    }
+  } else {
+    R2m = "Insufficient data"
+    R2c = "Insufficient data"
+  }
+  
+  summary = data.frame("R<sup>2</sup> (Marginal)" = R2m, #report values as a table
+                       "R<sup>2</sup> (Conditional)" = R2c, #<sup> is HTML coding for supercript
+                       check.names = FALSE) #to allow for a space in column header name
+  
+  summary #return
+})  
+```
+
+```{r reactive for DAR4 site heatmap}
+title_labels = list( #since html doesnt work for the titles/axes in this graph, create separate labels to make it more user friendly
+  cmax = "Cmax (ug/mL)",
+  cmax_d = "Dose Normalized Cmax (kg*ug/mL/mg)",
+  au_clast = "AUClast (day*ug/mL)",
+  au_clast_d = "Dose Normalized AUClast (day*kg*ug/mL/mg)",
+  aucinf_obs = "AUCinf (day*ug/mL)",
+  aucinf_d_obs = "Dose Normalized AUCinf (day*kg*ug/mL/mg)",
+  cl_obs = "Clearance (mL/kg)",
+  vss_obs = "Vss (mL/kg)",        # Expression here
+  hl_lambda_z = "t1/2 (day)",     # Expression here
+  property1 = "property1",
+  solubility = "Solubility (% in PBS-1 mg/mL)",
+  species = "Animal Species",
+  clone = "Clone",
+  payload = "Payload",
+  dar = "DAR",
+  linker_drug = "Linker-Drug",
+  dose = "Dose (mg/kg)",
+  property3 = "Property 3")
+
+identify_site_combination = function(site_1, site_2, site_3) { #input is the 3 sites
+  sites = c(site_1, site_2, site_3) #combine them into one string
+  sites = sites[!is.na(sites)] #remove NAs
+  if (length(sites) == 0) return(NA) #if there are no sites, return NA
+  return(paste(sort(sites), collapse = "_")) #else, return the site combinations sorted
+}
+
+# Create site effect matrix
+site_effect_matrix = function(df_filtered, metric) { #input is the filtered data and the metric/ y-axis value (inputted)
+  
+  # Add site combination column and filter out NA combinations
+  df_filtered = 
+    df_filtered %>%
+    #create a new column and combine the site columns into one using the identity site_combination function -> pmap takes the sites columns as inputa and iterates/maps 
+    #these inputs into the function programmatically to produce the new site_combination column
+    mutate(site_combination = pmap_chr(list(site_1, site_2, site_3), identify_site_combination)) %>% 
+    filter(!is.na(site_combination), !is.na(.data[[metric]]))
+  
+  if (nrow(df_filtered) == 0) return(NULL) #if the filtered data is empty, return NULL
+  
+  # Get all unique individual sites
+  all_sites = unique(c(df_filtered$site_1, df_filtered$site_2, df_filtered$site_3)) #get a list of all unique site values accross all 3 columns
+  all_sites = all_sites[!is.na(all_sites)] #filter out NAs
+  
+  if (length(all_sites) < 2) return(NULL) #if theres not enough unique sites, retrun NULL
+  
+  # Calculate mean metric value for each site combination
+  site_effects = 
+    df_filtered %>%
+    group_by(site_combination) %>% #group_by() groups each unique site_combination with a PK value 
+    summarize( #will only include the summary statistics outline below in the df
+      mean_value = mean(.data[[metric]], na.rm = TRUE), # find the mean metric/inputted y-value of each unique group/site_combination 
+      count = n(), #find the counts
+      .groups = "drop") #ungroup
+  
+  # Initialize matrices- dimensions based on length of all_sites
+  n_sites = length(all_sites)
+  effect_matrix = matrix(NA, nrow = n_sites, ncol = n_sites)
+  rownames(effect_matrix) = all_sites
+  colnames(effect_matrix) = all_sites
+  
+  
+  # Fill matrices based on site combinations
+  for (i in 1:nrow(site_effects)) { #for the length of the df containing the mean values for the sites in the filtered data
+    combo = site_effects$site_combination[i] #get the site combinations
+    sites_in_combo = strsplit(combo, "_")[[1]] #split them to fill in the column/row labels
+    
+    # Single site - fill diagonal
+    if (length(sites_in_combo) == 1) { #if there is only one site
+      site = sites_in_combo[1] #site = the first and only site value you get from sites_in_combo
+      if (site %in% all_sites) { #if this site exists in filtered_df
+        effect_matrix[site, site] = site_effects$mean_value[i] #show the mean value along the diagonal
+      } #end if (site %in% all_sites)
+      # Pairwise sites - fill off-diagonal symmetrically
+    } else if (length(sites_in_combo) == 2) { #if there are two sites
+      site1 = sites_in_combo[1] #site1 = the first site value you get from sites_in_combo
+      site2 = sites_in_combo[2] #site2 = the second site value you get from sites_in_combo
+      if (all(c(site1, site2) %in% all_sites)) { #if these sites exists in filtered_df
+        effect_matrix[site1, site2] = site_effects$mean_value[i] 
+        effect_matrix[site2, site1] = site_effects$mean_value[i] #show the mean value off the diagonal
+      } #end f (all(c(site1, site2) %in% all_sites))
+    } #end else if (length(sites_in_combo) == 2)
+    # 3+ site combinations are ignored in this heatmap---- plotted separately in DAR6 heatmap
+  } #end for (i in 1:nrow(site_effects))
+  
+  return(effect_matrix)
+} #end site_effect_matrix function
+
+#Plotting function
+dar_four_heatmap = function(effect_matrix, metric_label, show_counts = TRUE) {
+  
+  if (is.null(effect_matrix) || all(is.na(effect_matrix))) {
+    plot(NA, xlim=c(0,1), ylim=c(0,1), xaxt='n', yaxt='n', bty='n', xlab='', ylab='')
+    text(0.5, 0.5, "Insufficient data for site combination analysis", cex = 1.2)
+    return() #return empty plot if effect_matrix is empty
+  } #end if (is.null(effect_matrix) || all(is.na(effect_matrix)))
+  
+  pheatmap(effect_matrix, #create heatmap
+           cluster_rows = FALSE,
+           cluster_cols = FALSE, #do not reorder column and rows
+           main = paste("DAR2 and DAR4 Site Combination Effects on", metric_label), #title
+           color = viridis::viridis(50), #color scheme for boxes
+           display_numbers = TRUE, #show mean values
+           na_col = "grey", # Color for NA values #gray out missing values
+           number_color = "red",
+           fontsize_number = 12)
+}
+
+
+# Reactive expression for Shiny
+dar4_heatmap_reactive = reactive({
+  #assign a variable to the current reactive expression (changes based on user input)
+  df_filtered = filter_df()
+  req(df_filtered)
+  
+  metric = input$y_axis_choice
+  
+  #use function to create outputs
+  site_effect_matrix(df_filtered, metric) #send df_filtered and metric as the input values of the function to create the matrix 
+})
+```
+
+```{r reactive for DAR6 site heatmap}
+third_site_effect = function(df_filtered, metric, display_title) { #inputs are the filtered data, the metric/ y-axis value (inputted), and reader friednly label of metric
+  df_filtered = 
+    df_filtered %>%
+    #create a new column and combine the site columns into one using the identity site_combination function -> pmap takes the sites columns as inputa and iterates/maps 
+    #these inputs into the function programmatically to produce the new site_combination column
+    mutate(site_combination = pmap_chr(list(site_1, site_2, site_3), identify_site_combination)) %>% 
+    filter(!is.na(site_combination), !is.na(.data[[metric]])) #filter out NAs
+  
+  three_site_combos = df_filtered %>%
+    filter(str_count(site_combination, "_") == 2) %>% # Filter for 3-site combinations (contains exactly 2 underscores)
+    group_by(site_combination) %>% #group_by() groups each unique site_combination with a PK value 
+    summarize( #will only include the summary statistics outline below in the df
+      mean_value = mean(.data[[metric]], na.rm = TRUE), # find the mean metric/inputted y-value of each unique group/site_combination 
+      count = n(), #find the counts
+      .groups = "drop") #ungroup
+  
+  if (nrow(three_site_combos) == 0) {
+    plot(NA, xlim=c(0,1), ylim=c(0,1), xaxt='n', yaxt='n', bty='n', xlab='', ylab='')
+    text(0.5, 0.5, "No 3-site combinations found", cex = 1.2)
+    return() #return empty plot if there are no 3 site combos
+  } #end if (nrow(three_site_combos) == 0)
+  
+  # Define the column and row site values
+  site_coords = three_site_combos %>%
+    separate(site_combination, into = c("site1", "site2", "site3"), sep = "_") %>%
+    mutate(
+      combo_label = paste(site1, site2, site3, sep = "-"), # Create a combined label for the heatmap
+      row_pos = as.numeric(as.factor(paste(site1, site2, sep = "_"))), #row index will be the number of factor variables in site1 and site2 combos
+      col_pos = as.numeric(as.factor(site3)) # column index will be the number of factor variables in site3 
+    ) #end mutate
+  
+  # Initialize matrix- dimensions based on the max # 1 and 2 combos (row) and of 3rd site (col)
+  max_row = max(site_coords$row_pos)
+  max_col = max(site_coords$col_pos)
+  heat_matrix = matrix(NA, nrow = max_row, ncol = max_col) #initialize 
+  
+  # Fill matrix with average values
+  for (i in 1:nrow(site_coords)) {
+    heat_matrix[site_coords$row_pos[i], site_coords$col_pos[i]] = site_coords$mean_value[i] #show the mean on each sites 1,2 and site 3 combo
+  } #end for (i in 1:nrow(site_coords))
+  
+  # Create row and column labels
+  row_names = site_coords %>% 
+    distinct(row_pos, site1, site2) %>% #show the unique combos of site1 and site2
+    arrange(row_pos) %>% #arrange them by its factor # (row_pos) to match matrix
+    mutate(label = paste(site1, site2, sep = "-")) %>% #reader-friendly label
+    pull(label) #turn label into a column
+  
+  col_names = site_coords %>% 
+    distinct(col_pos, site3) %>% #unique values of 3rd site
+    arrange(col_pos) %>% #arrange them by its factor # (col_pos) to match matrix
+    pull(site3) #turn site3 (label) into a column
+  
+  #add labels to matrix
+  rownames(heat_matrix) = row_names 
+  colnames(heat_matrix) = col_names
+  
+  # Create heatmap
+  pheatmap(heat_matrix,
+           cluster_rows = FALSE,
+           cluster_cols = FALSE, #do not reorder column and rows
+           main = paste("Third-Site Combination Effects on", display_title), #title
+           color = viridis::viridis(50), #color scheme for boxes
+           display_numbers = TRUE, #show mean values
+           na_col = "grey", # Color for NA values #gray out missing values
+           number_color = "red",
+           fontsize_number = 12)
+} #end function
+
+# Reactive expression for Shiny
+dar6_heatmap_reactive = reactive({
+  # Assign a variable to the current reactive expression (changes based on user input)
+  df_filtered = filter_df()
+  metric = input$y_axis_choice 
+  
+  req(df_filtered) 
+  
+  display_title = title_labels[metric] %||% metric #use reader-friendly labels if available
+  
+  third_site_effect(df_filtered, metric, display_title)  #send df_filtered, metric, and display_title as the input values of the function
+})
+
+```
+
+```{r reactive for time conc curves}
+time_conc_reactive = reactive({ #reactive to filter time_conc_data
+  #assign a variable to the current reactive expression (changes based on user input)
+  filtered_data = filter_df()
+  req(filtered_data)
+  
+  # Extract the filtering conditions that were applied to the main data
+  filtered_subjID = unique(filtered_data$subjID) #since each data point has a unique subjID, match these values to those in time_conc_data
+  
+  # Apply the same filters to time_conc_data
+  filtered_time_conc = time_conc_data %>%
+    filter(subjID %in% filtered_subjID) #only include data that has the same subjID values as filtered_df (filtered from side panel filters)
+  
+  return(filtered_time_conc)
+})
+```
+
+
+```{r last updated info for data files}
+#file.info extracts info about file like time last changed, size, etc
+output$property1_last_modified = renderText({
+  property1_info = file.info("property1_data_anonym.xlsx")
+  if (!is.null(property1_info) && !is.na(property1_info$mtime)) { #error check; make sure the file exists
+    paste0("<i>", strong("property1 Data last modified: "), property1_info$mtime, "</i>") #<i> is HTML coding for italics; strong() for bold
+  } else { #if null
+    "<i>property1 Data last modified: Not available</i>"
+  } #end else
+})
+
+output$nca_last_modified = renderText({
+  nca_info = file.info("NCA_Final_Parameters_anonym.xlsx")
+  if (!is.null(nca_info) && !is.na(nca_info$mtime)) { #error check; make sure the file exists
+    paste0("<i>", strong("NCA Data last modified: "), nca_info$mtime, "</i>") #<i> is HTML coding for italics; strong() for bold
+  } else { #if null
+    "<i>NCA Data last modified: Not available</i>"
+  } #end else
+})
+
+output$property2_last_modified = renderText({
+  property2_info = file.info("ADC_property2_Compilation_anonym.xlsx")
+  if (!is.null(property2_info) && !is.na(property2_info$mtime)) { #error check; make sure the file exists
+    paste0("<i>", strong("property2 Data last modified: "), property2_info$mtime, "</i>") #<i> is HTML coding for italics; strong() for bold
+  } else { #if null
+    "<i>property2 Data last modified: Not available</i>"
+  } #end else
+})
+
+
+```
+
+```{r filtered data plot}
+output$distribution_plot = renderPlotly({
+  #assign value to the current reactive expression (changes based on user input)
+  df_plot = filter_df()
+  
+  req(input$plot_type) #ensure this selection is made before continuing
+  
+  if (input$x_axis_choice == "dar" || input$key_choice == "dar") {
+    df_plot$dar = factor(df_plot$dar) #keep DAR as numeric for analysis, but display as factor to make it easier to deselect/visualize in plot
+  } #end if (input$x_axis_choice == "dar" || input$key_choice == "dar")
+  
+  if (input$plot_type == "box") { #boxplot chosen
+    req(input$x_axis_choice, input$y_axis_choice, input$key_choice) #ensure this selection is made before continuing
+    
+    graph = plot_ly(
+      data = df_plot,
+      x = as.formula(paste0("~", input$x_axis_choice)), #converts input choices as to string using paste0 then converts it to a formula to work in graph
+      y = as.formula(paste0("~", input$y_axis_choice)),
+      color = as.formula(paste0("~", input$key_choice)),
+      type = "box",
+      boxmode = "group") #shows boxplots side by side 
+    
+    if (input$log_scale_y) { #adjust y scale to log
+      graph = graph %>% layout(yaxis = list(type = "log"))
+    } #end log scale if
+    graph = 
+      graph %>% 
+      layout(xaxis = list(title = axis_labels[input$x_axis_choice] %||% input$x_axis_choice), #use the axis labels for increased readability or use the actual col name
+             yaxis = list(title = axis_labels[input$y_axis_choice] %||% input$y_axis_choice))
+    
+  } else if (input$plot_type == "histogram") { #boxplot chosen
+    req(input$x_axis_choice, input$key_choice) #ensure this selection is made before continuing
+    graph = plot_ly(
+      data = df_plot,
+      x = as.formula(paste0("~", input$x_axis_choice)), #converts input choices as to string using paste0 then converts it to a formula to work in graph
+      color = as.formula(paste0("~", input$key_choice)),
+      type = "histogram")
+    
+    if (input$log_scale_y) { #adjust y scale to log
+      graph = graph %>% layout(yaxis = list(type = "log"))
+    } #end log scale if
+    
+    graph = 
+      graph %>% 
+      layout(xaxis = list(title = axis_labels[input$x_axis_choice] %||% input$x_axis_choice), #use the axis labels for increased readability or use the actual col name
+             yaxis = list(title = "Count"))
+    
+  } else if (input$plot_type == "heatmap") { #boxplot chosen
+    req(input$x_axis_choice, input$y_axis_choice) #ensure this selection is made before continuing
+    
+    graph = plot_ly(
+      data = df_plot,
+      x = as.formula(paste0("~", input$x_axis_choice)), #converts input choices as to string using paste0 then converts it to a formula to work in graph
+      y = as.formula(paste0("~", input$y_axis_choice)),
+      type = "histogram2d",
+      colorscale = "Plasma",
+      zmax = 10, #set this so small counts of certain values dont mess up color scale
+      autobinx = TRUE, #automatically determine binning
+      autobiny = TRUE)
+    
+    if (input$log_scale_y) { #adjust y scale to log
+      graph = graph %>% layout(yaxis = list(type = "log"))
+    } #end log scale if 
+    
+    graph = 
+      graph %>% 
+      layout(xaxis = list(title = axis_labels[input$x_axis_choice] %||% input$x_axis_choice), #use the axis labels for increased readability or use the actual col name
+             yaxis = list(title = axis_labels[input$y_axis_choice] %||% input$y_axis_choice))
+  } #end if (input$plot_type == "heatmap")
+  
+  graph #return graph
+})
+```
+
+```{r species comparison plot}
+output$species_comp = renderPlotly({
+  #assign value to the current reactive expression (changes based on user input)
+  list_to_plot = split_species()
+  
+  req(input$y_axis_choice) #ensure this selection is made before continuing
+  
+  if (length(input$species_choice) < 2 || length(list_to_plot) < 2) { #if these are less than two, that means 2 species have not been selected
+    return(plotly_empty() %>% layout(title = "Select two species for comparison"))
+  }
+  #assign value to the user input
+  pk_data = input$y_axis_choice
+  species1_original = input$species_choice[1] #species1 will be the first selection made
+  species2_original = input$species_choice[2] #species2 will be the second selection made
+  
+  # Get rid of special character (/) in species names for use in formulas
+  species1 = gsub("/", "", species1_original)
+  species2 = gsub("/", "", species2_original)
+  
+  #extract the dataframes from the list created from split_species()
+  df1 = list_to_plot[[species1_original]]
+  df2 = list_to_plot[[species2_original]]
+  
+  pk_title = axis_labels[input$y_axis_choice] %||% input$y_axis_choice #use the axis labels for increased readability or use the actual col name
+  
+  if (is.null(df1) || is.null(df2) || nrow(df1) == 0 || nrow(df2) == 0) { #if data frames for selected species is empty
+    return(plotly_empty() %>% layout(title = "Data not available for selected species"))
+  } #end df1/df2 null if
+  
+  df1_pk = df1 %>%
+    select(cnp, dose, all_of(pk_data)) %>% #select the cnp col and the column specified by the user input of pk_data (aka the y axis selection)
+    #rename col from its PK parameter to PK_species1 to specify this comes from species 1
+    rename(!!paste0("PK_", species1) := all_of(pk_data)) #!! gets col name from string created by paste0(), := dynamically renames if input changes)
+  
+  df2_pk = df2 %>%
+    select(cnp, dose, all_of(pk_data)) %>% #select the cnp col and the column specified by the user input of pk_data (aka the y axis selection)
+    #rename col from its PK parameter to PK_species1 to specify this comes from species 1
+    rename(!!paste0("PK_", species2) := all_of(pk_data)) #!! gets col name from string created by paste0(), := dynamically renames if input changes)
+  
+  # join the two species dataframes by their common cnp (if they exist)
+  df_paired = inner_join(df1_pk, df2_pk, by = c("cnp", "dose")) #many-to-many since CNPs repeat
+  
+  if (nrow(df_paired) == 0) { #if there's no common CNP
+    return(plotly_empty() %>% layout(title = "No common compounds for comparison"))
+  } #end df_paired == 0 if
+  
+  # Calculate pearson correlation coefficient
+  cor_coef = cor(df_paired[[paste0("PK_", species1)]],
+                 df_paired[[paste0("PK_", species2)]],
+                 use = "complete.obs", method = "pearson")
+  
+  r_text = sprintf("r = %.3f", cor_coef) #convert to text to print on graph (rounding to 3 decimal places)
+  
+  # Create linear regression model using the names without any special chracters
+  lm_model = lm(as.formula(paste(paste0("PK_", species2), "~", paste0("PK_", species1))), data = df_paired) #linear regression since we expect a linear model
+  
+  scatter = plot_ly( #scatter plot to show points
+    data = df_paired,
+    x = as.formula(paste0("~PK_", species1)),
+    y = as.formula(paste0("~PK_", species2)),
+    type = "scatter",
+    mode = "markers",
+    color = ~cnp, #differentiate by molecule in legend
+    text = ~paste("CNP: ", cnp, "<br>", #text shown when mouse is over data point (includes the CNP, species 1/2 name and their PK values)
+                  "Dose:", dose, "<br>",
+                  species1_original, " PK: ", get(paste0("PK_", species1)), "<br>",
+                  species2_original, " PK: ", get(paste0("PK_", species2))),
+    hoverinfo = "text"
+  ) %>%
+    # Add regression line
+    add_lines(
+      x = ~get(paste0("PK_", species1)),
+      y = fitted(lm_model),
+      line = list(color = 'red'),
+      showlegend = FALSE #set to false since legend to show molecule CNP instead
+    ) %>%
+    # Add correlation annotations
+    add_annotations(
+      x = 1.02,
+      y = .7,
+      xref = "paper",
+      yref = "paper",
+      text = paste(r_text),
+      showarrow = FALSE,
+      font = list(size = 14, color = "red", weight = "bold"),
+      align = "left") %>%
+    layout(
+      title = paste(pk_title, " Comparison for ", species1_original, " vs. ", species2_original),
+      xaxis = list(title = paste(species1_original)),
+      yaxis = list(title = paste(species2_original)),
+      showlegend = TRUE)
+  
+  if (input$log_y_species_comp) { #y log scale option
+    scatter = scatter %>% layout(yaxis = list(type = "log"))
+  }
+  
+  if (input$log_x_species_comp) { #y log scale option
+    scatter = scatter %>% layout(xaxis = list(type = "log"))
+  }
+  
+  scatter #return plot
+})
+```
+
+```{r regression plot}
+output$pk_plot = renderPlotly({
+  #assign value to the current reactive expression (changes based on user input)
+  filtered_data = filter_df()
+  
+  x_var = input$x_axis_choice
+  y_var = input$y_axis_choice
+  
+  # Always create the basic scatter plot regardless if regression errors out
+  plot_object = plot_ly(
+    data = filtered_data,
+    y = as.formula(paste0("~", y_var)),
+    x = as.formula(paste0("~", x_var)),
+    type = "scatter",
+    mode = "markers",
+    name = "Real Data Points"
+  )
+  
+  # Try to add regression elements if available
+  tryCatch({
+    
+    predicted_values = model_values_reactive()
+    equation_text = equation_reactive() 
+    
+    # Only proceed if predicted values exist
+    if (!is.null(predicted_values) && nrow(predicted_values) > 0) {
+      x_numeric = is.numeric(filtered_data[[x_var]]) #check if x_var is numeric
+      
+      # Filter predicted_values to get fixed effects data
+      fixed_effects_data = predicted_values[predicted_values$type == "Fixed Effects (Overall Average)", ]
+      
+      # Add the fixed effects line/points
+      if (x_numeric) { #if x is numeric
+        plot_object = plot_object %>%
+          add_lines(
+            data = fixed_effects_data,
+            x = as.formula(paste0("~", x_var)),
+            y = ~predicted_y,
+            name = "Fixed Effects",
+            line = list(color = 'red', width = 3),
+            showlegend = TRUE
+          )
+      } else { #if x is categorical
+        plot_object = plot_object %>%
+          add_trace(
+            data = fixed_effects_data,
+            x = as.formula(paste0("~", x_var)),
+            y = ~predicted_y,
+            type = "scatter",
+            mode = "markers",
+            marker = list(color = 'red', size = 10, symbol = 'star'),
+            name = "Fixed Effects",
+            showlegend = TRUE
+          )
+      } #end x_numeric else
+    } # End if (!is.null(predicted_values) && nrow(predicted_values) > 0)
+    
+    # Add the equation as an annotation if it's available
+    if (!is.null(equation_text)) {
+      plot_object = plot_object %>%
+        add_annotations(
+          x = 0.07, # X position (0 = left, 1 = right of plot area)
+          y = 0.98, # Y position (0 = bottom, 1 = top of plot area)
+          xref = "paper", # Use paper coordinates (0 to 1)
+          yref = "paper", # Use paper coordinates (0 to 1)
+          text = equation_text,
+          showarrow = FALSE,
+          font = list(size = 14, color = "blue"), 
+          align = "left")
+    } #end if (!is.null(equation_text))
+  }, error = function(e) {
+    # If anything fails in the regression elements, just continue with the basic plot
+    message("Regression elements failed: ", e$message)
+  }) #end tryCatch
+  
+  #allow users to change to log scale
+  if (input$log_scale_regression) {
+    plot_object = plot_object %>% layout(yaxis = list(type = "log"))
+  } #end if (input$log_scale_regression)
+  
+  # Format title and axes labels
+  plot_object = plot_object %>%
+    layout(
+      xaxis = list(title = axis_labels[input$x_axis_choice] %||% input$x_axis_choice), #use the axis labels for increased readability or use the actual col name
+      yaxis = list(title = axis_labels[input$y_axis_choice] %||% input$y_axis_choice))
+  
+  plot_object # return plot
+})
+```
+
+```{r DAR4 heatmap plot}
+output$dar4_heatmap = renderPlot({
+  #assign a variable to the current reactive expression (changes based on user input)
+  result_list = dar4_heatmap_reactive()
+  metric_label = title_labels[input$y_axis_choice] %||% input$y_axis_choice #use reader-friendly labels if available
+  
+  dar_four_heatmap(result_list, metric_label, show_counts) #send these values as the input values of the function to plot the heatmap
+})
+```
+
+```{r DAR6 heatmap plot}
+# Corrected renderPlotly
+output$dar6_heatmap = renderPlot({
+  dar6_heatmap_reactive()  # Use the reactive expression result
+})
+```
+
+```{r time- conc plot}
+output$time_conc_plot = renderPlotly({ #place holder for time concentration curves plot
+  #assign a variable to the current reactive expression (changes based on user input)
+  data_df = time_conc_reactive()  
+  req(data_df)
+  
+  # Function to generate each plot
+  plot_ly( #plot the time vs concentration
+    data = data_df, 
+    x = ~relative_nominal_time,
+    y = ~concentration_result,
+    type = "scatter",
+    mode =  "lines+markers", #include the scatter points and connect the successive points
+    color = ~subjID #have a new color for each subjID
+  ) %>%
+    layout(
+      title = ("Time vs Concentration"),
+      xaxis = list(title = "Relative Nominal Time (day)"),
+      yaxis = list(title = "Concentration (ug/ml)"),
+      legend = list(title = list(text = "Study # - Subject ID"))
+    )
+  
+})
+```
+
+
+```{r species comp table}
+output$species_table = renderDataTable({
+  req(input$y_axis_choice)
+  
+  list_to_plot = split_species()
+  
+  # Get the user inputs (PK data to compare and the first two species picked from dropdown)
+  pk_data = input$y_axis_choice
+  species1 = input$species_choice[1]
+  species2 = input$species_choice[2]
+  
+  #pull dataframe from binded lists
+  df1 = list_to_plot[[species1]]
+  df2 = list_to_plot[[species2]]
+  
+  df1_pk = df1 %>%
+    select(cnp, all_of(pk_data)) %>%  #select the cnp col and the column specified by the user input of pk_data (aka the y axis selection)
+    # Rename to species name
+    rename(!!paste0("PK_", species1) := all_of(pk_data)) #!! gets col name from string created by paste0(), := dynamically renames if input changes)
+  
+  df2_pk = df2 %>%
+    select(cnp, all_of(pk_data)) %>% #select the cnp col and the column specified by the user input of pk_data (aka the y axis selection)
+    # Rename to species name
+    rename(!!paste0("PK_", species2) := all_of(pk_data)) #!! gets col name from string created by paste0(), := dynamically renames if input changes)
+  
+  # join the two species dataframes by their common cnp (if they exist)
+  df_paired = inner_join(df1_pk, df2_pk, by = "cnp", relationship = "many-to-many")
+  
+  # Check if df_paired is empty
+  if (nrow(df_paired) == 0) {
+    return(data.frame(Message = "No common compounds (CNP) found between the selected species for comparison."))
+  }
+  
+  datatable(
+    df_paired,
+    options = list(
+      lengthMenu = list(c(10, 50, 100, -1), c("10", "50", "100", "All")), #Allow user to change how many rows they can see at once
+      dom = 'ftlip', #order of table components - Filtering (search box) first, then table, length ("Show X entries" dropdown), info summary, and pagination
+      scrollX = TRUE, # horizontal scrolling
+      scrollY = "400px" # vertical scrolling
+    ), #end options
+    rownames = FALSE, # Do not display R's default row numbers
+    callback = JS("
+      $('th').css({'white-space': 'nowrap'}); //no wrap text in column
+      $('thead th').css('text-align', 'center');  //center column name headers
+    ") #end JS
+  ) #end dataTable 
+  
+})
+
+#Download data
+output$downloadCompData = downloadHandler(
+  #downloaded file name is based off function that returns the date and time of download with _Data_Points_Table.csv
+  filename = function() {
+    paste0(format(Sys.time(), "%Y-%m-%d_%H-%M-%S"), "_Species_Comp_Table.csv")
+  }, #end filename function
+  
+  #the content of the file will be filter_df() with no row names
+  content = function(file) {
+    data_df = filter_df()
+    write.csv(data_df, file, row.names = FALSE)
+  } #end content file
+) #end downloadHandler
+```
+
+```{r data summary table}
+output$summary_table = renderDataTable({
+  
+  #assign variable name to current reactive and user inputs
+  filtered_data = filter_df()
+  x_var = input$x_axis_choice
+  y_var = input$y_axis_choice
+  
+  req(input$y_axis_choice, input$x_axis_choice)  
+  
+  table = data.frame( #return the number of data points, x points, and y points in currently filtered data set
+    "Measure" = c("Number of Data Points", 
+                  "Unique X values", 
+                  "Unique Y values" ), 
+    "Value" =  c(nrow(filtered_data), 
+                 length(unique(filtered_data[[x_var]])), 
+                 length(unique(filtered_data[[y_var]])))
+  ) #end data.frame()
+  
+  datatable(
+    table,
+    options = list(
+      dom = 't', #include only the table - no other table components
+      scrollX = TRUE,
+      paging = FALSE), # show all data without scrolling
+    rownames = FALSE, # Do not display R's default row numbers
+    callback = JS("
+      $('th').css({'white-space': 'nowrap'}); //no wrap text in column
+      $('thead th').css('text-align', 'center');  //center column name headers
+    ") #end JS
+  ) #end dataTable         
+})
+```
+
+```{r association table}
+output$asc_table = renderDataTable({
+  association_test = association_reactive()
+  
+  datatable(
+    association_test,
+    options = list(
+      dom = 't', # include only the table - no other table components
+      scrollY = "100px" # vertical scrolling 
+    ), 
+    rownames = FALSE, # Do not display R's default row numbers
+    escape = FALSE, #allow for spaces in column headers
+    callback = JS("
+      $('th').css({'white-space': 'nowrap'}); //no wrap text in column
+      $('thead th').css('text-align', 'center');  //center column name headers
+    ") #end JS
+  ) #end dataTable
+})
+```
+
+```{r R2 summary table}
+output$R2_table = renderDataTable({
+  model_summary = R2_reactive()
+  
+  datatable(
+    model_summary,
+    options = list(
+      dom = 't', #include only the table - no other table components
+      scrollY = "100px",  
+      paging = TRUE),
+    rownames = FALSE, # Do not display R's default row numbers
+    escape = FALSE, #allow for spaces in column headers
+    #no wrap text and align text center
+    callback = JS("
+      $('th').css({'white-space': 'nowrap'}); //no wrap text in column
+      $('thead th').css('text-align', 'center');  //center column name headers
+    ") #end JS
+  ) #end dataTable  
+  
+})
+```
+
+```{r data points table}
+output$filter_data = renderDataTable({ #placeholder for data table
+  #assign a variable to the current reactive expression (changes based on user input)
+  data_df = filter_df()
+  req(data_df)
+  
+  datatable(
+    data_df,
+    options = list(
+      lengthMenu = list(c(10, 50, 100, -1), c("10", "50", "100", "All")), #Allow user to change how many rows they can see at once
+      dom = 'ftlip', #order of table components - Filtering (search box) first, then table, length ("Show X entries" dropdown), info summary, and pagination
+      scrollX = TRUE, # horizontal scrolling
+      scrollY = "400px" # vertical scrolling
+    ),
+    rownames = FALSE, # Do not display R's default row numbers
+    #no wrap text and align text center
+    callback = JS("
+      $('th').css({'white-space': 'nowrap'});
+      $('thead th').css('text-align', 'center');
+    ") #end JS
+  ) #end dataTable
+}) 
+
+#Download data
+output$downloadRealData = downloadHandler(
+  #downloaded file name is based off function that returns the date and time of download with _Data_Points_Table.csv
+  filename = function() {
+    paste0(format(Sys.time(), "%Y-%m-%d_%H-%M-%S"), "_Data_Points_Table.csv")
+  }, #end filename function
+  #the content of the file will be filter_df() with no row names
+  content = function(file) {
+    data_df = filter_df()
+    write.csv(data_df, file, row.names = FALSE)
+  }
+)
+```
+
+```{r time- conc table}
+output$time_conc_table = renderDataTable({ #placeholder for data table
+  #assign a variable to the current reactive expression (changes based on user input)
+  data_df = time_conc_reactive()  
+  req(data_df)
+  
+  datatable(
+    data_df,
+    options = list(
+      lengthMenu = list(c(10, 50, 100, -1), c("10", "50", "100", "All")), #Allow user to change how many rows they can see at once
+      dom = 'ftlip', #order of table components - Filtering (search box) first, then table, length ("Show X entries" dropdown), info summary, and pagination
+      scrollX = TRUE, # horizontal scrolling
+      scrollY = "400px" # vertical scrolling
+    ),
+    rownames = FALSE, # Do not display R's default row numbers
+    #no wrap text and align text center
+    callback = JS("
+      $('th').css({'white-space': 'nowrap'}); 
+      $('thead th').css('text-align', 'center');
+    ") #end JS
+  ) #end datatable
+}) 
+
+#Download data
+output$downloadTimeConcData = downloadHandler(
+  #downloaded file name is based off function that returns the date and time of download with _Data_Points_Table.csv
+  filename = function() {
+    paste0(format(Sys.time(), "%Y-%m-%d_%H-%M-%S"), "_Time_Concentraion_Table.csv")
+  }, #end filename function
+  #the content of the file will be filter_df() with no row names
+  content = function(file) {
+    data_df = filter_df()
+    write.csv(data_df, file, row.names = FALSE)
+  }
+)
+```
+
+
+
+```{r README UI, include=FALSE}
+# UI to take all the code from the server side and visualize it in an organized way.
+# Code chunks to define:
+#   * Sidebar - formats all the filters users can select to filter out the data points to exclude in analysis {sidebar} makes it universal even when users switch pages
+#   * Main Dashboard - all the plots/graphs that contain the NCA/property1/solubility/property2 data; formatted into tabs to switch between 
+#   * Time vs Concentration Curves - plots the curves based on the filtered data
+```
+
+Sidebar {.sidebar}
+=====================================
+  
+  ```{r format sidebar/filter dropdowns}
+# UI for payload 
+# For the very first dropdown, base it on the full dataset.
+selectizeInput( #allows for multiple selections
+  "payload_choice", 
+  "Payload Selection:", #title
+  choices = c("All", sort(unique(as.character(data_merged$payload)))), #use as.chracter() to get the actual names of the unique values
+  multiple = TRUE, #allow multiple selections
+  options = list(
+    placeholder = "Select one or more payloads", #what shows when no selection is made
+    onInitialize = I('function() { this.setValue(""); }'), #clear all previous choices
+    plugins = list('remove_button') #allows user to remove a selection
+  ) #end list () options
+) #end selectizeInput
+
+# UI for species
+selectizeInput(
+  "species_choice", 
+  "Species Selection:", #title
+  choices = NULL,  # Will be updated server-side
+  multiple = TRUE, #allow multiple selections
+  options = list(
+    placeholder = "Select one or more species", #what shows when no selection is made
+    plugins = list('remove_button') #allows user to remove a selection
+  ) #end list () options
+) #end selectizeInput
+
+# UI for clone/mAb
+selectizeInput(
+  "mab_choice", 
+  "Clone Selection:", #title
+  choices = NULL,  # Will be updated server-side
+  multiple = TRUE, #allow multiple selections
+  options = list(
+    placeholder = "Select one or more clone", #what shows when no selection is made
+    plugins = list('remove_button') #allows user to remove a selection
+  ) #end list () options
+) #end selectizeInput
+
+# UI for linker-drug
+selectizeInput(
+  "linker_choice", 
+  "Linker-Drug Selection:", #title
+  choices = NULL,  # Will be updated server-side
+  multiple = TRUE, #allow multiple selections
+  options = list(
+    placeholder = "Select one or more linker-drug", #what shows when no selection is made
+    plugins = list('remove_button') #allows user to remove a selection
+  ) #end list () options
+) #end selectizeInput
+
+# UI for dar
+selectizeInput(
+  "dar_choice", 
+  "DAR Selection:", #title
+  choices = NULL,  # Will be updated server-side
+  multiple = TRUE, #allow multiple selections
+  options = list(
+    placeholder = "Select one or more DAR", #what shows when no selection is made
+    plugins = list('remove_button') #allows user to remove a selection
+  ) #end list () options
+) #end selectizeInput
+
+# UI for sites
+uiOutput("all_sites_ui") #display ui for site selections
+
+#sliding scale for dose
+shinyWidgets::sliderTextInput( #shinyWidgets allows more controls for slider display options
+  inputId = "dose_range",
+  label = "Dose Range Selection (mg/kg):", 
+  choices = c(0, 0.2, 1, 2, 4.01, 4.97, 5, 5.26, 5.65, 6, 6.05, 6.72, 10, 30, 100, 120, 163, 174), #from data_merged values-makes it easier for users to move slider here
+  selected = c(0, 174), # Initial selection 
+  grid = TRUE # Show a grid underneath the slider
+) #end sliderTextInput()
+
+# Add a button to toggle more filters
+actionButton("toggle_extra_filters", "Show More Filters", class = "btn-primary")
+
+# Conditional panel for extra filters
+conditionalPanel(
+  condition = "input.toggle_extra_filters % 2 == 1", # Show if button clicked an odd number of times 
+  
+  # UI for study
+  selectizeInput(
+    "study_choice", 
+    "Study Selection:", #title
+    choices = NULL,  # Will be updated server-side
+    multiple = TRUE, #allow multiple selections
+    options = list(
+      placeholder = "Select one or more Study", #what shows when no selection is made
+      plugins = list('remove_button') #allows user to remove a selection
+    ) #end list () options
+  ), #end selectizeInput
+  
+  # UI for CNJ
+  selectizeInput(
+    "cnj_choice", 
+    "Molecule Selection:", #title
+    choices = NULL,  # Will be updated server-side
+    multiple = TRUE,
+    options = list(
+      placeholder = "Select one or more Study", #what shows when no selection is made
+      plugins = list('remove_button') #allows user to remove a selection
+    ) #end list () options
+  ) #end selectizeInput
+) #end conditionalPanel
+
+br() #add spaces
+br()
+br()
+htmlOutput("property1_last_modified") # last updated status
+htmlOutput("nca_last_modified") 
+htmlOutput("property2_last_modified")
+```
+
+
+Main Dashboard 
+=====================================
+  
+  Column
+-----------------------------------------------------------------------
+  
+  ```{r format main dashboard panels}
+fluidPage(
+  fluidRow( #new row
+    column(3, # new column (width =6 for half the column width, =12 for the full width)
+           selectInput( #get user inputs
+             "y_axis_choice",
+             label = h4("Select Y-axis"), #title (h1 is largest font then decreases as numbers go up)
+             choices = sort(c( #rename variable names for dropdown so its more readable
+               "CMax" = "cmax",
+               "Dose Normalized Cmax" = "cmax_d", 
+               "AUClast" = "au_clast", 
+               "Dose Normalized AUClast" = "au_clast_d", 
+               "AUCinf" = "aucinf_obs", 
+               "Dose Normalized AUCinf" = "aucinf_d_obs", 
+               "Clearance" = "cl_obs", 
+               "Vss" = "vss_obs", 
+               "t1/2" = "hl_lambda_z",
+               "property1" = "property1",
+               "Solubility" = "solubility",
+               "Property 3" = "property3")),
+             selected = "cl_obs" # Default selection
+           )), #end SelectInput() and column()
+    column(3, # new column (width =6 for half the column width, =12 for the full width)
+           selectInput(#get user inputs
+             "x_axis_choice",
+             label = h4("Select X-axis"), #title
+             choices = sort(c( #rename variable names for dropdown so its more readable
+               "Animal Species" = "species", 
+               "Clone" = "clone", 
+               "Payload" = "payload", 
+               "DAR" = "dar", 
+               "Linker-Drug" = "linker_drug", 
+               "Dose" = "dose",
+               "property1" = "property1",
+               "Sites" = "site_combination",
+               "Clearance" = "cl_obs",
+               "Property 3" = "property3")),
+             selected = "property1" # Default selection
+           )), #end selectInput() and column()
+    column(3, #new column
+           selectInput(#get user inputs
+             "key_choice",
+             label = h4("Select legend variable"), #title
+             choices = sort(c( #only factor variables
+               "Animal Species" = "species", 
+               "Clone" = "clone", 
+               "Payload" = "payload", 
+               "DAR" = "dar", 
+               "Drug logP" = "drug_log_p",
+               "Sites" = "site_combination", 
+               "Linker-Drug" = "linker_drug")),
+             selected = "x_axis_choice" # Default selection
+           )) #end selectInput() and column()
+  ), #end fluidRow
+  tabsetPanel( #sets up tabs so users can toggle between graphs/tables
+    tabPanel("Data Distribution", #new tab
+             h4("Filtered Data"), #title
+             fluidRow( #new row
+               column(8, #new column
+                      plotlyOutput("distribution_plot")),
+               column(4, #new column
+                      h4("Data Summary"), #title
+                      dataTableOutput("summary_table")
+               )), # end column() end fluidRow
+             fluidRow( #new row
+               column(6, #new column
+                      checkboxInput("log_scale_y", "Apply Log Scale to Y-axis", value = FALSE)),
+               column(6,  #new row
+                      radioButtons("plot_type", "Choose plot type:",
+                                   choices = c("Boxplot" = "box", "Histogram" = "histogram", "Heatmap" = "heatmap"),
+                                   selected = "box", #default to boxplot
+                                   inline = TRUE) #set to true so the choices are all in one line
+               ) #end column
+             ) #end fluidRow
+    ),  #end tabPanel
+    tabPanel("Site Heatmap",
+             h4("Site Effects Heatmaps"),
+             fluidRow(
+               column(12,
+                      plotOutput("dar4_heatmap", height = "600px") # Use plotOutput for pheatmap
+               ) #end column()
+             ), #endfluidRow
+             fluidRow(
+               column(12,
+                      br(),
+                      br(),
+                      br(), 
+                      plotOutput("dar6_heatmap", height = "600px") # Use plotOutput for pheatmap
+               ) #end column
+             ) #end fluidRow
+    ),  #end tabPanel
+    tabPanel("Species Comparison Plot", #new tab
+             fluidRow( #new row
+               plotlyOutput("species_comp")),
+             fluidRow( #new row
+               column(6, # new column
+                      checkboxInput("log_y_species_comp", "Apply Log Scale to Y-axis", value = FALSE)
+               ), #end column()
+               column(6, # new column
+                      checkboxInput("log_x_species_comp", "Apply Log Scale to X-axis", value = FALSE)
+               ) #end column()
+             ) #endfluidRow
+    ), #end tabPanel
+    tabPanel("Species Comparison Table", #new tab
+             h4("Table of Values from Species Comparison Plot"), #title
+             downloadButton("downloadCompData", "Download Data Table", class = "btn-link"), #show download button on top of plot
+             fluidRow( #new row
+               column(12, #new column
+                      dataTableOutput("species_table"))
+             )), #end fluidRow and tabPanel
+  ), #end tabsetPanel
+  
+  tabsetPanel( #sets up tabs so users can toggle between graphs/tables
+    tabPanel("Plot", #new tab
+             h4("Regression and Assocation Fit"), #title
+             fluidRow( #new row
+               column(8, #new column
+                      plotlyOutput("pk_plot")),
+               column(4, #new column
+                      h4("Association Testing"),
+                      dataTableOutput("asc_table"),
+                      br(), #add space between tables
+                      h4(HTML("R<sup>2</sup> Values")), #<sup> is HTML coding for superscript
+                      dataTableOutput("R2_table")
+               )), #end column and fluidRow
+             fluidRow( #new row
+               column(12, #new column
+                      checkboxInput("log_scale_regression", "Apply Log Scale to Y-axis", value = FALSE))
+             )), #end fluidRow and tabPanel
+    tabPanel("Data Points", #new tab
+             h4("Table of Data Points"), #title
+             downloadButton("downloadRealData", "Download Data Table", class = "btn-link"), #download button formatting- shows on top of plot
+             fluidRow( #new row
+               column(12, #new column
+                      div(style = "width: 950px; overflow-x: auto;", # set table width and horizontal scroll of extra columns to avoid stretching the graph above
+                          dataTableOutput("filter_data", width = "100%"))
+               )) #end column and fluidRow
+    ) #End tabPanel
+  ) #End tabsetPanel
+) #End fluidPage()
+```
+
+
+Time vs Concentration Curves
+=====================================
+  
+  Column
+-----------------------------------------------------------------------
+  ```{r format time - conc dashboard panels}
+fluidPage( #new page
+  tabsetPanel( #sets up tabs so users can toggle between graphs/tables
+    tabPanel("Time vs Concentration Plot", #new tab
+             h4("Please click the 'show more filters' button in the side panel to filter by study or molecule (CNJ) ID"), #title
+             plotlyOutput("time_conc_plot", width = "900px", height = "900px" )),
+    tabPanel("Time vs Concentration Table", #new tab
+             h4("Table of Values from Time vs Concentration Plot"), #title
+             downloadButton("downloadTimeConcData", "Download Data Table", class = "btn-link"), #show download button on top of plot
+             fluidRow( #new row
+               column(12, #new column
+                      dataTableOutput("time_conc_table"))
+             )), #end fluidRow and tabPanel
+  )) #end tabsetPanel and fluidPage
+```
+
+
+
